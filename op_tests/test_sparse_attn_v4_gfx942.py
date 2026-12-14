@@ -34,6 +34,10 @@ def _csr(rows):
     ],
 )
 def test_two_source_attention(tokens, heads, prefix_len, rotate):
+    if tokens > 1 and prefix_len:
+        # Keep both the normal and padded fixtures unsplit on every gfx942.
+        cus = torch.cuda.get_device_properties(0).multi_processor_count
+        tokens = max(tokens, 3 * cus)
     gen = torch.Generator(device="cuda").manual_seed(41)
 
     def randn(*shape):
@@ -41,7 +45,7 @@ def test_two_source_attention(tokens, heads, prefix_len, rotate):
 
     q = randn(tokens, heads, 512).bfloat16()
     prefix = randn(1024 if prefix_len else 0, 512).bfloat16()
-    extend = randn(1024, 512).bfloat16()
+    extend = randn(max(1024, tokens + 127), 512).bfloat16()
     sink = randn(heads)
     prefix_rows = [list(range(prefix_len)) for _ in range(tokens)]
     extend_rows = [list(range(i, i + 128)) for i in range(tokens)]
@@ -54,6 +58,17 @@ def test_two_source_attention(tokens, heads, prefix_len, rotate):
         extend_rows[4] = extend_rows[4][:65]
         prefix_rows[5] = extend_rows[5] = []
         extend_rows[6] = [-1] * 128
+        if prefix_len:
+            # Full, non-contiguous and duplicate slots are still valid. A
+            # negative slot in any of the four wave stripes requires masking.
+            prefix_rows[0].reverse()
+            prefix_rows[0][3] = prefix_rows[0][2]
+            for row, slot in enumerate((0, 191, 320, 511), start=1):
+                prefix_rows[row][slot] = -row
+            prefix_rows[6] = [-1] * 512
+            prefix_rows[7].pop()
+            prefix_rows[8].append(512)
+            prefix_rows[-1] = extend_rows[-1] = []  # padded tail
     pi, pp = _csr(prefix_rows)
     ei, ep = _csr(extend_rows)
     angle = randn(tokens, 32)
@@ -68,9 +83,21 @@ def test_two_source_attention(tokens, heads, prefix_len, rotate):
     torch.testing.assert_close(
         sparse_attn_v4_gfx942(*args, decode=tokens == 1, **rope), out, rtol=0, atol=0
     )
-    for i in sorted(set([*range(min(7, tokens)), tokens - 1])):
+    if tokens > 1 and prefix_len:
+        # An extra masked tile forces the generic CSR traversal without
+        # changing a single valid key or its order. Compare all BF16 bits.
+        padded = [row + [-1] if len(row) == 512 else row for row in prefix_rows]
+        masked = sparse_attn_v4_gfx942(
+            q, prefix, *_csr(padded), extend, ei, ep, sink, scale, **rope
+        )
+        assert torch.equal(out.view(torch.int16), masked.view(torch.int16))
+
+    for i in sorted(set([*range(min(10, tokens)), tokens - 1])):
         kv = torch.cat(
-            [prefix[prefix_rows[i]], extend[[s for s in extend_rows[i] if s >= 0]]]
+            [
+                prefix[[s for s in prefix_rows[i] if s >= 0]],
+                extend[[s for s in extend_rows[i] if s >= 0]],
+            ]
         ).float()
         scores = (q[i].float() @ kv.T) * scale
         prob = torch.softmax(torch.cat((scores, sink[:, None]), dim=1), dim=1)

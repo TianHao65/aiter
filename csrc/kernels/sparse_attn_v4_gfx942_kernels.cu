@@ -39,6 +39,7 @@ constexpr int kWave = 64;
 constexpr int kHeadTile = 16;
 constexpr int kHeadDim = 512;
 constexpr int kRopeDim = 64;
+constexpr int kFullPrefix = 512;
 constexpr int kMaxSplits = 32;
 constexpr float kLog2E = 1.4426950408889634f;
 constexpr float kNegLarge = -3.4028234663852886e38f;
@@ -115,11 +116,25 @@ __device__ __forceinline__ int contiguous_extend_base(
     return __all(first_half && second_half) ? first : -1;
 }
 
-template <bool WaveSlices, bool LinearExtend = false>
+template <bool WaveSlices, bool LinearExtend = false, bool FullPrefix = false>
 __device__ __forceinline__ uint32_t prefetch_coop_4w(
     const uint16_t* __restrict__ kv_base, int64_t kv_stride_n,
     const int* __restrict__ indices_ptr, int idx_base,
     int k_start, int k_hi, int w, int lane, Pref4& pref, int contiguous_slot0) {
+    if constexpr (FullPrefix) {
+        static_assert(WaveSlices && !LinearExtend);
+        // The workgroup has checked all 512 slots. Each iteration consumes a
+        // complete 16-key tile in the original CSR order.
+        const int key = lane >> 4;
+        const int d_off = (w * 16 + (lane & 15)) * 8;
+        const int* tile = indices_ptr + idx_base + k_start;
+        const int slot = lane < 16 ? tile[lane] : 0;
+        pref.r0 = *reinterpret_cast<const u32x4_t*>(kv_base + static_cast<int64_t>(__shfl(slot, key)) * kv_stride_n + d_off);
+        pref.r1 = *reinterpret_cast<const u32x4_t*>(kv_base + static_cast<int64_t>(__shfl(slot, key + 4)) * kv_stride_n + d_off);
+        pref.r2 = *reinterpret_cast<const u32x4_t*>(kv_base + static_cast<int64_t>(__shfl(slot, key + 8)) * kv_stride_n + d_off);
+        pref.r3 = *reinterpret_cast<const u32x4_t*>(kv_base + static_cast<int64_t>(__shfl(slot, key + 12)) * kv_stride_n + d_off);
+        return 0xffffu;
+    }
     const u32x4_t zero = {0u, 0u, 0u, 0u};
     pref.r0 = zero; pref.r1 = zero; pref.r2 = zero; pref.r3 = zero;
     if constexpr (LinearExtend) {
@@ -172,7 +187,7 @@ __device__ __forceinline__ uint32_t prefetch_coop_4w(
     return valid_mask;
 }
 
-template <bool WaveSlices = false, bool LinearExtend = false>
+template <bool WaveSlices = false, bool LinearExtend = false, bool FullPrefix = false>
 __device__ __forceinline__ void walk_region_4w(
     Smem4W& smem, const uint16_t* __restrict__ kv_base, int64_t kv_stride_n,
     const int* __restrict__ indices_ptr, int idx_base, int k_lo, int k_hi,
@@ -189,7 +204,7 @@ __device__ __forceinline__ void walk_region_4w(
     if constexpr (LinearExtend)
         contiguous_slot0 = contiguous_extend_base(indices_ptr, idx_base, k_hi, lane);
     Pref4 pref;
-    uint32_t valid_mask = prefetch_coop_4w<WaveSlices, LinearExtend>(
+    uint32_t valid_mask = prefetch_coop_4w<WaveSlices, LinearExtend, FullPrefix>(
         kv_base, kv_stride_n, indices_ptr, idx_base, k_lo, k_hi, w, lane, pref, contiguous_slot0);
 
     for (int k_start = k_lo; k_start < k_hi; k_start += 16) {
@@ -215,7 +230,7 @@ __device__ __forceinline__ void walk_region_4w(
         // Overlap NEXT tile's 1024B full-row global loads with THIS tile's QK^T + softmax + PV!
         const int next_k = k_start + 16;
         if (next_k < k_hi) {
-            valid_mask = prefetch_coop_4w<WaveSlices, LinearExtend>(
+            valid_mask = prefetch_coop_4w<WaveSlices, LinearExtend, FullPrefix>(
                 kv_base, kv_stride_n, indices_ptr, idx_base, next_k, k_hi, w, lane, pref, contiguous_slot0);
         }
 
@@ -235,8 +250,10 @@ __device__ __forceinline__ void walk_region_4w(
 
             fp32x4_t s = smem.s_red[0][lane] + smem.s_red[1][lane] + smem.s_red[2][lane] + smem.s_red[3][lane];
             const uint32_t lv = (cur_mask >> (4 * g)) & 0xfu;
-            const bool ok0 = head_valid && ((lv >> 0) & 1u), ok1 = head_valid && ((lv >> 1) & 1u);
-            const bool ok2 = head_valid && ((lv >> 2) & 1u), ok3 = head_valid && ((lv >> 3) & 1u);
+            const bool ok0 = FullPrefix || (head_valid && ((lv >> 0) & 1u));
+            const bool ok1 = FullPrefix || (head_valid && ((lv >> 1) & 1u));
+            const bool ok2 = FullPrefix || (head_valid && ((lv >> 2) & 1u));
+            const bool ok3 = FullPrefix || (head_valid && ((lv >> 3) & 1u));
             const float sv0 = ok0 ? (s[0] * qk_scale) : kNegLarge, sv1 = ok1 ? (s[1] * qk_scale) : kNegLarge;
             const float sv2 = ok2 ? (s[2] * qk_scale) : kNegLarge, sv3 = ok3 ? (s[3] * qk_scale) : kNegLarge;
             float m_loc = fmaxf(fmaxf(sv0, sv1), fmaxf(sv2, sv3));
@@ -331,7 +348,29 @@ sparse_attn_v4_unsplit_4w_kernel(
     const float qk_scale = softmax_scale * kLog2E;
 
     const int p_start = kv_indptr_prefix[t], p_len = kv_indptr_prefix[t + 1] - p_start;
-    if (p_len > 0) walk_region_4w<WaveSlices>(smem, unified_kv_ptr, pkv_stride_n, kv_indices_prefix, p_start, 0, p_len, w, lane, head_valid, qk_scale, q_reg, m_i, l_i, o_acc);
+    bool full_prefix = false;
+    if constexpr (WaveSlices) {
+        if (p_len == kFullPrefix) {
+            // Validate one 128-slot stripe per wave. Padded rows, sentinels,
+            // and differently sized CSR prefixes keep the existing kernel path.
+            __shared__ int all_slots_valid[4];
+            const int* stripe = kv_indices_prefix + p_start + w * 128;
+            const bool valid = __all((stripe[lane] | stripe[lane + 64]) >= 0);
+            if (lane == 0) all_slots_valid[w] = valid;
+            __syncthreads();
+            full_prefix = all_slots_valid[0] && all_slots_valid[1] &&
+                          all_slots_valid[2] && all_slots_valid[3];
+        }
+        if (full_prefix) {
+            walk_region_4w<true, false, true>(smem, unified_kv_ptr, pkv_stride_n,
+                kv_indices_prefix, p_start, 0, kFullPrefix, w, lane, head_valid,
+                qk_scale, q_reg, m_i, l_i, o_acc);
+        }
+    }
+    if (!full_prefix && p_len > 0) {
+        walk_region_4w<WaveSlices>(smem, unified_kv_ptr, pkv_stride_n, kv_indices_prefix,
+            p_start, 0, p_len, w, lane, head_valid, qk_scale, q_reg, m_i, l_i, o_acc);
+    }
     const int e_start = kv_indptr_extend[t], e_len = kv_indptr_extend[t + 1] - e_start;
     if (e_len > 0) walk_region_4w<WaveSlices, WaveSlices>(smem, kv_ptr, ekv_stride_n, kv_indices_extend, e_start, 0, e_len, w, lane, head_valid, qk_scale, q_reg, m_i, l_i, o_acc);
 
