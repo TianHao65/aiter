@@ -2249,6 +2249,13 @@
         ],
         "is_experimental": "True"
     },
+    "module_topk_ballot_gfx942": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/kernels/topk_ballot_kernels.cu'"
+        ],
+        "flags_extra_hip": ["'-Wno-hip-deprecated-builtins'"],
+        "torch_exclude": "True"
+    },
     "module_topk_plain": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/topk_plain_pybind.cu'",
