@@ -990,6 +990,10 @@ static int check_shape(const float* logits, int stride, int k) {
 
 static size_t align256(size_t n) { return (n + 255) & ~static_cast<size_t>(255); }
 
+// AITER JIT uses -fvisibility=hidden and --gc-sections. Keep the C API
+// available to the ctypes wrapper while hiding implementation details.
+#pragma GCC visibility push(default)
+
 // Return codes for both launchers: 0 on launch; 1 for k; 2 for a row pitch
 // that is not a multiple of 4 floats; 3 for a row or slice too wide to hold in
 // registers; 4 for parts or a missing workspace.
@@ -1070,5 +1074,7 @@ extern "C" int topk_ballot_split_launch(const float* logits, const int* seq_lens
     if (!ok) return 3;
     return static_cast<int>(hipGetLastError());
 }
+
+#pragma GCC visibility pop
 
 #endif  // host or gfx942
