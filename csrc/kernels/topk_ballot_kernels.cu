@@ -1015,16 +1015,10 @@ extern "C" int topk_ballot_launch(const float* logits, const int* seq_lens, int*
                                   float* values, int rows, int stride, int next_n, int k,
                                   hipStream_t stream) {
     if (const int rc = check_shape(logits, stride, k)) return rc;
-    if (!values && rows == 1 && next_n == 1 && k == 512 &&
-        (stride == 16384 || stride == 51200) && is_mi308x()) {
-        // Stage four keys per lane for candidate rows, three for ratio-2 rows.
-        // Overflow still uses the full register keys, including ties across waves.
-        if (stride == 16384)
-            topk_ballot_kernel<512, 8, false, 2048><<<1, 512, 0, stream>>>(
-                logits, seq_lens, indices, nullptr, stride, 1, 512);
-        else
-            topk_ballot_kernel<1024, 13, false, 3072><<<1, 1024, 0, stream>>>(
-                logits, seq_lens, indices, nullptr, stride, 1, 512);
+    // Use the generic 4096-key staging capacity on compact candidate rows.
+    if (!values && rows == 1 && next_n == 1 && k == 512 && stride == 51200 && is_mi308x()) {
+        topk_ballot_kernel<1024, 13, false, 3072><<<1, 1024, 0, stream>>>(
+            logits, seq_lens, indices, nullptr, stride, 1, 512);
         return static_cast<int>(hipGetLastError());
     }
     const bool ok = dispatch_vec<49>(stride, [&](auto vec) {
