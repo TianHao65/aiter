@@ -56,6 +56,7 @@ def test_two_source_attention(tokens, heads, prefix_len, rotate):
         extend_rows[2][65] = extend_rows[2][64]
         extend_rows[3][70] = -1
         extend_rows[4] = extend_rows[4][:65]
+        extend_rows[5][1:127] = reversed(extend_rows[5][1:127])
         prefix_rows[5] = extend_rows[5] = []
         extend_rows[6] = [-1] * 128
         if prefix_len:

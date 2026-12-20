@@ -122,8 +122,18 @@ __device__ __forceinline__ uint32_t prefetch_coop_4w(
     const int* __restrict__ indices_ptr, int idx_base,
     int k_start, int k_hi, int w, int lane, Pref4& pref, int contiguous_slot0) {
     if constexpr (FullPrefix) {
-        static_assert(WaveSlices && !LinearExtend);
-        // The workgroup has checked all 512 slots. Each iteration consumes a
+        static_assert(WaveSlices);
+        if constexpr (LinearExtend) {
+            const int key = lane >> 4;
+            const int d_off = (w * 16 + (lane & 15)) * 8;
+            const auto* src = kv_base + (int64_t(contiguous_slot0) + k_start + key) * kv_stride_n + d_off;
+            pref.r0 = *reinterpret_cast<const u32x4_t*>(src);
+            pref.r1 = *reinterpret_cast<const u32x4_t*>(src + 4 * kv_stride_n);
+            pref.r2 = *reinterpret_cast<const u32x4_t*>(src + 8 * kv_stride_n);
+            pref.r3 = *reinterpret_cast<const u32x4_t*>(src + 12 * kv_stride_n);
+            return 0xffffu;
+        }
+        // All slots in this region were validated. Each iteration consumes a
         // complete 16-key tile in the original CSR order.
         const int key = lane >> 4;
         const int d_off = (w * 16 + (lane & 15)) * 8;
@@ -192,7 +202,7 @@ __device__ __forceinline__ void walk_region_4w(
     Smem4W& smem, const uint16_t* __restrict__ kv_base, int64_t kv_stride_n,
     const int* __restrict__ indices_ptr, int idx_base, int k_lo, int k_hi,
     int w, int lane, bool head_valid, float qk_scale,
-    const bf16x4_t q_reg[8], float& m_i, float& l_i, fp32x4_t o_acc[8]) {
+    const bf16x4_t q_reg[8], float& m_i, float& l_i, fp32x4_t o_acc[8], int first = -1) {
     if (k_lo >= k_hi) return;
     const int r = lane & 15, g = lane >> 4;
     const int g_half = g & 1, g_hi = g >> 1;
@@ -200,8 +210,8 @@ __device__ __forceinline__ void walk_region_4w(
     const int c8_wave = w * 16;
     const int k0 = w * 4 + 0, k1 = w * 4 + 1, k2 = w * 4 + 2, k3 = w * 4 + 3;
 
-    int contiguous_slot0 = -1;
-    if constexpr (LinearExtend)
+    int contiguous_slot0 = first;
+    if constexpr (LinearExtend && !FullPrefix)
         contiguous_slot0 = contiguous_extend_base(indices_ptr, idx_base, k_hi, lane);
     Pref4 pref;
     uint32_t valid_mask = prefetch_coop_4w<WaveSlices, LinearExtend, FullPrefix>(
@@ -318,7 +328,7 @@ __device__ __forceinline__ void store_output_4w(
     }
 }
 
-template <bool FuseInvRope, bool TunePrefill = false>
+template <bool FuseInvRope, bool TunePrefill = false, bool FullWindow = false>
 __global__ void __launch_bounds__(256, 3)
 sparse_attn_v4_unsplit_4w_kernel(
     const uint16_t* __restrict__ q_ptr, const uint16_t* __restrict__ unified_kv_ptr,
@@ -372,7 +382,19 @@ sparse_attn_v4_unsplit_4w_kernel(
             p_start, 0, p_len, w, lane, head_valid, qk_scale, q_reg, m_i, l_i, o_acc);
     }
     const int e_start = kv_indptr_extend[t], e_len = kv_indptr_extend[t + 1] - e_start;
-    if (e_len > 0) walk_region_4w<WaveSlices, WaveSlices>(smem, kv_ptr, ekv_stride_n, kv_indices_extend, e_start, 0, e_len, w, lane, head_valid, qk_scale, q_reg, m_i, l_i, o_acc);
+
+    int first = -1;
+    // Only skip per-tile masks after proving that all 128 CSR entries are adjacent.
+    if constexpr (FullWindow) {
+        if (e_len == 128) first = contiguous_extend_base(kv_indices_extend, e_start, e_len, lane);
+        if (first >= 0)
+            walk_region_4w<true, true, true>(smem, kv_ptr, ekv_stride_n, kv_indices_extend,
+                e_start, 0, 128, w, lane, head_valid, qk_scale, q_reg, m_i, l_i, o_acc, first);
+    }
+    if (first < 0 && e_len > 0) {
+        walk_region_4w<WaveSlices, WaveSlices>(smem, kv_ptr, ekv_stride_n, kv_indices_extend,
+            e_start, 0, e_len, w, lane, head_valid, qk_scale, q_reg, m_i, l_i, o_acc);
+    }
 
     const float sink_log2 = head_valid ? (attn_sink[h] * kLog2E) : kNegLarge;
     const float m_final = fmaxf(m_i, sink_log2);
@@ -601,7 +623,7 @@ int sparse_attn_v4_gfx942_launch(
         auto fn = fuse_irope ? sparse_attn_v4_unsplit_4w_kernel<true, false>
                              : sparse_attn_v4_unsplit_4w_kernel<false, false>;
         if (tune_prefill)
-            fn = fuse_irope ? sparse_attn_v4_unsplit_4w_kernel<true, true>
+            fn = fuse_irope ? sparse_attn_v4_unsplit_4w_kernel<true, true, true>
                             : sparse_attn_v4_unsplit_4w_kernel<false, true>;
         hipLaunchKernelGGL(
             fn, grid, dim3(256, 1, 1), 0, stream,
