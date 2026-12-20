@@ -663,7 +663,7 @@ def compile_down_decode_tp(
 
 @functools.cache
 def compile_down_decode_mixed_tp(
-    *, N, K, KP, TOPK, E, WORLD, MAX_M, DEST="ar", DEFER=False
+    *, N, K, KP, TOPK, E, WORLD, MAX_M, DEST="ar", DEFER=False, VEC4=False
 ):
     """Launcher ``(mid, topk_ids, topk_weight, w, w_delta, w_scale, shared_w, shared_scale, out, M, tab, parity, err,
     rank, limit, stream)`` (module docstring): the arguments of ``decode_a8w4.compile_a8w4_down_decode_mixed`` with
@@ -680,7 +680,7 @@ def compile_down_decode_mixed_tp(
     tail = (N, NB, MAX_M * NB, WORLD, DEST)
     # The single-GPU mixed Down's waves (the shared column on two where that fits) and prefetch.
     _, WAVES = dec._down_mixed_waves(K, TOPK, True)
-    PREFETCH = dec.down_decode_mixed_prefetch(K, True)
+    PREFETCH = dec.down_decode_mixed_prefetch(K, True, VEC4=VEC4)
     Storage = dec.down_decode_mixed_storage(K, TOPK, True)
     if DEFER:
         exchange = _exchange_pair_deferred
@@ -724,6 +724,7 @@ def compile_down_decode_mixed_tp(
             p_w_scale,
             p_shared,
             p_shared_scale,
+            VEC4=VEC4,
         )
         gpu.barrier()
         exchange(

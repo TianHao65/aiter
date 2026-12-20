@@ -1725,10 +1725,14 @@ def _down_mixed_waves(K, TOPK, SHARED):
     return SPLIT, TOPK + 1 if SPLIT else TOPK
 
 
-def down_decode_mixed_prefetch(K, SHARED, PREFETCH=None):
-    """64-K blocks each wave of ``compile_a8w4_down_decode_mixed`` loads before staging its row (default: all with
-    ``SHARED``, else 3)."""
+def down_decode_mixed_prefetch(K, SHARED, PREFETCH=None, *, VEC4=False):
+    """Number of 64-K weight blocks each wave issues before staging its row."""
     KB = K // 64
+    if VEC4:
+        assert SHARED and K == 576
+        # Stagger four of the nine weight loads across the MFMA loop.
+        if PREFETCH is None:
+            return 5
     if PREFETCH is None:
         # The mixed Down issues all blocks first: measured in one process under CUDA graph replay at the
         # DeepSeek-V4.1 layers M 1-4 (9 blocks), 3 first took 1.00-1.03x the time. The per-route Down issues 3 first:
@@ -1752,6 +1756,59 @@ def down_decode_mixed_storage(K, TOPK, SHARED=True):
     return SharedStorage
 
 
+def _load_mixed_mid(p_mid, row, lane, K, vector):
+    """A wave loads one intermediate row. Keep loads in the branch that uses them."""
+    if not vector:
+        mid = fx.make_view(
+            fxh._as_ptr(p_mid, fx.Float32) + fx.Int64(row) * K,
+            fx.make_layout(K, 1),
+        )
+        return [mid[lane + 64 * u] for u in range_constexpr(K // 64)]
+
+    # 576 floats = two 256-float strips and one scalar per lane.
+    ptr = _global_ptr(p_mid, fx.Float32, 16) + fx.Int64(row) * K
+    values = []
+    for i in range_constexpr(2):
+        packet = fx.ptr_load(
+            ptr + lane * 4 + 256 * i, result_type=Vec.make_type(4, fx.Float32)
+        )
+        for k in range_constexpr(4):
+            values.append(fx.Float32(packet[k]))
+    tail = fx.make_view(ptr + 512, fx.make_layout(64, 1))
+    values.append(tail[lane])
+    return values
+
+
+def _stage_mixed_mid(mq_base, base, lane, values, scale, vector, fast):
+    """Write the quantized row to LDS in K order for the MFMA broadcasts."""
+    if not vector:
+        if fast:
+            _stage_row_fast(mq_base, base, lane, values, scale, 2)
+        else:
+            _stage_row_ieee(mq_base, base, lane, values, scale)
+        return
+
+    if fast:
+        inv = fx.Float32(1.0) / scale
+        q = [_quant_fast(v, scale, inv, 2) for v in values]
+    else:
+        q = [_quant(v, scale) for v in values]
+    for i in range_constexpr(2):
+        a = i * 4
+        word = _fp8_word_q(q[a], q[a + 1], q[a + 2], q[a + 3])
+        _lds_store(
+            mq_base,
+            base + lane * 4 + 256 * i,
+            Vec.from_elements([word], fx.Uint32),
+            fx.Uint32,
+            4,
+        )
+    tail = _fp8_pair_q(q[8], fx.Float32(0.0)).to(fx.Uint8)
+    _lds_store(
+        mq_base, base + 512 + lane, Vec.from_elements([tail], fx.Uint8), fx.Uint8, 1
+    )
+
+
 @flyc.jit
 def down_decode_mixed_partials(
     N,
@@ -1771,11 +1828,15 @@ def down_decode_mixed_partials(
     p_shared,
     p_shared_scale,
     K_REAL=None,
+    VEC4=False,
 ):
     """Body of ``compile_a8w4_down_decode_mixed`` up to the partial sums of its 32 channels per column in LDS (shared
     with the tensor-parallel variants, ``mega_moe_tp_gfx942/decode_tp.py``; ``Storage`` from
     ``down_decode_mixed_storage``, ``PREFETCH`` from ``down_decode_mixed_prefetch``, ``E`` an int). Returns ``(tid, j,
     token, part_base)``: ``down_decode_mixed_sum`` reads the partials after a barrier.
+
+    ``VEC4`` requires the aligned 576-float rows selected by ``moe_a8w4._mixed_down_vec4``.
+    Each routed lane writes its two adjacent channel partials as a single aligned pair.
 
     ``K_REAL`` (zero-padded K, ``K - 64 < K_REAL``; the tensor-parallel variant): when the last 64-K block's second
     32-K half is all padding (``_decode_tail``), a routed column's wave reads and multiplies only its first half there
@@ -1824,11 +1885,7 @@ def down_decode_mixed_partials(
     # branch, where its wait for the intermediate row would hold back the weight loads.
     shared = ((wave >= R) if SPLIT else (wave == R)) if SHARED else _never()
     if shared:
-        mid = fx.make_view(
-            fxh._as_ptr(p_mid, fx.Float32) + fx.Int64(row + R) * K,
-            fx.make_layout(K, 1),
-        )
-        mids = [mid[lane + 64 * u] for u in range_constexpr(KB)]
+        mids = _load_mixed_mid(p_mid, row + R, lane, K, VEC4)
         live = (expert == E) & (first >= 0)
         w_rsrc = _rsrc(_address(p_shared), live.select(fx.Int64(N * KP), fx.Int64(0)))
         s_rsrc = _rsrc(
@@ -1866,9 +1923,9 @@ def down_decode_mixed_partials(
         rocdl.sched_barrier(0)
         amax, row_scale = _row_amax_scale(mids)
         if _fast_div_ok(amax):
-            _stage_row_fast(mq_base, stage, lane, mids, row_scale, 2)
+            _stage_mixed_mid(mq_base, stage, lane, mids, row_scale, VEC4, True)
         else:
-            _stage_row_ieee(mq_base, stage, lane, mids, row_scale)
+            _stage_mixed_mid(mq_base, stage, lane, mids, row_scale, VEC4, False)
         _wave_fence()
         accs = [fx.full(4, 0.0, fx.Float32) for _ in blocks]
         for i in range_constexpr(KB):
@@ -1896,11 +1953,7 @@ def down_decode_mixed_partials(
                 )
     else:
         base = wave * K
-        mid = fx.make_view(
-            fxh._as_ptr(p_mid, fx.Float32) + fx.Int64(row + wave) * K,
-            fx.make_layout(K, 1),
-        )
-        mids = [mid[lane + 64 * u] for u in range_constexpr(KB)]
+        mids = _load_mixed_mid(p_mid, row + wave, lane, K, VEC4)
         w_buf = a8w4.expert_bytes(p_weight, expert, W_BYTES, masked=True)
         d_buf = a8w4.expert_bytes(p_w_delta, expert, D_BYTES, masked=True)
         w_voff, d_voff, s_voff = _row_block_pair_offsets(lane, KB, KQ)
@@ -1939,9 +1992,9 @@ def down_decode_mixed_partials(
         rocdl.sched_barrier(0)
         amax, row_scale = _row_amax_scale(mids)
         if _fast_div_ok(amax):
-            _stage_row_fast(mq_base, base, lane, mids, row_scale, 2)
+            _stage_mixed_mid(mq_base, base, lane, mids, row_scale, VEC4, True)
         else:
-            _stage_row_ieee(mq_base, base, lane, mids, row_scale)
+            _stage_mixed_mid(mq_base, base, lane, mids, row_scale, VEC4, False)
         _wave_fence()
         accs = [fx.full(4, 0.0, fx.Float32), fx.full(4, 0.0, fx.Float32)]
         for i in range_constexpr(KB):
@@ -1976,14 +2029,23 @@ def down_decode_mixed_partials(
             for h in range_constexpr(2)
         ]
         if lane < 16:
-            for h in range_constexpr(2):
+            if const_expr(VEC4):
                 _lds_store(
                     part_base,
-                    (wave * 32 + _pair_channel(lane, h)) * 4,
-                    Vec.from_elements([totals[h]], fx.Float32),
+                    (wave * 32 + 2 * lane) * 4,
+                    Vec.from_elements(totals, fx.Float32),
                     fx.Float32,
-                    4,
+                    8,
                 )
+            else:
+                for h in range_constexpr(2):
+                    _lds_store(
+                        part_base,
+                        (wave * 32 + _pair_channel(lane, h)) * 4,
+                        Vec.from_elements([totals[h]], fx.Float32),
+                        fx.Float32,
+                        4,
+                    )
     return tid, j, token, part_base
 
 
@@ -1997,7 +2059,7 @@ def down_decode_mixed_sum(TOPK, part_base, c):
 
 
 def compile_a8w4_down_decode_mixed(
-    *, N, K, KP=None, TOPK, E=None, SHARED=True, PREFETCH=None
+    *, N, K, KP=None, TOPK, E=None, SHARED=True, PREFETCH=None, VEC4=False
 ):
     """The Down decode kernel that quantizes its intermediate rows itself: one wave per routing column (``TOPK``
     waves, at most 16), grid ``(N / 32, M)``, 32 output channels of one token per workgroup (two 16-row blocks read with
@@ -2020,8 +2082,9 @@ def compile_a8w4_down_decode_mixed(
     on its own (its own LUT copy and LDS row, a wavefront fence between staging and its MFMAs), so all of them issue
     their weight loads first and the workgroup meets only before the sum of their partials (``_tree_sum`` over the
     columns), which is written as BF16, so the output needs no clearing and no separate reduction. ``PREFETCH``: the
-    64-K blocks whose loads each wave issues before staging its row (default: all with ``SHARED``, else 3), each
-    further one as the MFMA loop consumes one.
+    64-K blocks each wave loads before staging its row, with the rest issued as the MFMA loop consumes them.
+    The default is 5 with ``VEC4``, otherwise all with ``SHARED`` and 3 without. ``VEC4`` requires aligned FP32
+    rows of 576 values (``moe_a8w4._mixed_down_vec4``).
 
     With ``SHARED``, where a wave more fits (at most 16 waves, LDS) and makes the waves a multiple of 4 (as many on
     each SIMD), the shared column takes two waves, one per 16-row block (each staging the shared intermediate row
@@ -2038,7 +2101,7 @@ def compile_a8w4_down_decode_mixed(
     ), f"unsupported {'mixed ' if SHARED else ''}Down decode shape N={N} K={K} KP={KP} TOPK={TOPK}"
     E = 0 if E is None else E  # traced in the folded-away shared branch only
     NB2 = N // 32
-    PREFETCH = down_decode_mixed_prefetch(K, SHARED, PREFETCH)
+    PREFETCH = down_decode_mixed_prefetch(K, SHARED, PREFETCH, VEC4=VEC4)
     _, WAVES = _down_mixed_waves(K, TOPK, SHARED)
     SharedStorage = down_decode_mixed_storage(K, TOPK, SHARED)
 
@@ -2074,6 +2137,7 @@ def compile_a8w4_down_decode_mixed(
             p_w_scale,
             p_shared,
             p_shared_scale,
+            VEC4=VEC4,
         )
         gpu.barrier()
         if tid < 32:

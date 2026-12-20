@@ -1545,6 +1545,11 @@ class MegaMoeTPGfx942:
             tail = (output, M, ws.dtab, ws.parity, self._err, cfg.rank, limit)
             if shared == "mixed":
                 launch = decode_tp.compile_down_decode_mixed_tp(
+                    VEC4=(
+                        cfg.world_size == 4
+                        and dest == "ar"
+                        and moe_a8w4._mixed_down_vec4(mid, weights)
+                    ),
                     N=H,
                     K=weights.inter_padded,
                     KP=weights.shared_w2.shape[1],

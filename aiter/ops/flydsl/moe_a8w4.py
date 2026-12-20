@@ -1191,9 +1191,25 @@ def _decode_kernels(
     )
 
 
+def _mixed_down_vec4(mid, weight):
+    """The one-token gfx942 mixed Down tile with aligned four-float loads."""
+    return (
+        mid.shape == (1, 7, 576)
+        and weight.has_shared
+        and weight.hidden == 5120
+        and weight.experts == 384
+        and weight.inter == weight.inter_padded == 576
+        and weight.shared_w2.shape == (5120, 640)
+        and mid.dtype == torch.float32
+        and mid.is_contiguous()
+        and mid.data_ptr() % 16 == 0
+        and get_gfx_runtime() == "gfx942"
+    )
+
+
 @functools.cache
 def _decode_mixed_kernels(
-    N1, H, I, KP, topk, experts, limit, device, *, gateup_pq=False
+    N1, H, I, KP, topk, experts, limit, device, *, gateup_pq=False, down_vec4=False
 ):
     """Mixed decode Gate/Up and Down launchers (a shared FP8 expert, id ``experts``, in the last of ``topk`` columns;
     its Down weight's K padded to ``KP``; ``gateup_pq``: the Gate/Up on pre-quantized rows, ``_TPHooks.x_scale``).
@@ -1208,7 +1224,7 @@ def _decode_mixed_kernels(
         **({"PREQUANT": True} if gateup_pq else {}),
     )
     down = decode_a8w4.compile_a8w4_down_decode_mixed(
-        N=H, K=I, KP=KP, TOPK=topk, E=experts, SHARED=True
+        N=H, K=I, KP=KP, TOPK=topk, E=experts, SHARED=True, VEC4=down_vec4
     )
     return gateup, down
 
@@ -1580,6 +1596,8 @@ def _fused_moe_decode_mixed(
         topk_ids = _routing_input(topk_ids, torch.int32, "topk_ids")
     if topk_weight.dtype != torch.float32 or not topk_weight.is_contiguous():
         topk_weight = _routing_input(topk_weight, torch.float32, "topk_weight")
+    mid = torch.empty((M, topk, I), dtype=torch.float32, device=hidden_states.device)
+    local_down = hooks is None or hooks.decode_down is None
     gateup, down = _decode_mixed_kernels(
         2 * I,
         H,
@@ -1589,9 +1607,9 @@ def _fused_moe_decode_mixed(
         weight.experts,
         limit,
         hidden_states.device.index,
-        **({} if x_scale is None else {"gateup_pq": True}),
+        gateup_pq=x_scale is not None,
+        down_vec4=local_down and _mixed_down_vec4(mid, weight),
     )
-    mid = torch.empty((M, topk, I), dtype=torch.float32, device=hidden_states.device)
     _launch(
         "a8w4_gateup_decode",
         gateup,
