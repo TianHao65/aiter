@@ -50,6 +50,23 @@ def test_decode_and_graph_replay(width, live):
 
 
 @gfx942
+@pytest.mark.parametrize("width", [16384, 51200])
+def test_single_wave_overflow_with_ties(width):
+    # More tied winners in wave 0 than fit in its LDS region. Leave an
+    # unaligned tail of strictly better keys and poison the padded columns.
+    live = width - 3
+    logits = torch.zeros((1, width), dtype=torch.float32, device="cuda")
+    logits[:, 100:1000] = 1
+    logits[:, live - 128 : live] = 2
+    logits[:, live:] = 3
+    lengths = torch.tensor([live], dtype=torch.int32, device="cuda")
+    out = torch.empty((1, 512), dtype=torch.int32, device="cuda")
+    assert try_ballot_topk(logits, lengths, out)
+    expected = list(range(100, 100 + 384)) + list(range(live - 128, live))
+    assert out[0].tolist() == expected
+
+
+@gfx942
 def test_unsupported_layouts_leave_output_unchanged():
     logits = torch.empty((1, 16384), dtype=torch.float32, device="cuda")
     lengths = torch.tensor([16384], dtype=torch.int32, device="cuda")

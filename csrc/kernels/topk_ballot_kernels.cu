@@ -5,7 +5,7 @@
 // The k largest scores win, ties keep the smallest indices, and the indices
 // come out ascending: the same answer as top_k_per_row_decode(stable=True).
 //
-// A workgroup of 512 threads holds its keys in registers and reads them once.
+// A workgroup of 512 or 1024 threads holds its keys in registers and reads them once.
 // Every count is a compare and a popcount of a ballot; there is no histogram
 // and no LDS atomic on a key.
 //   1. Each lane keeps four sub-maxima of its keys. Each wave bounds the
@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <type_traits>
 
 // Keep the host launchers in multi-architecture builds.
@@ -235,9 +236,10 @@ constexpr int kSplitMin = 75000;   // a shorter row is faster unsplit
 
 // A workgroup's staged keys: one region per wave, each followed by one load's
 // worth of slack so a store past the region lands there and not in the next.
-template <int Waves>
+template <int Waves, int Cap = kCap>
 struct Regions {
-    static constexpr int Region = kCap / Waves;
+    static_assert(Cap % (Waves * kWave) == 0, "stage an integral number of keys per lane");
+    static constexpr int Region = Cap / Waves;
     static constexpr int Stride = Region + kGroup;
     static constexpr int Slots = Region / kWave;
 };
@@ -281,11 +283,11 @@ struct SliceHead {
 // index order. On entry t carries the bits above b: at least k staged keys
 // are >= t and hi_n (< k) are >= t + 2^(b+1). sink(pos, i) writes winner i at
 // output position pos.
-template <int Waves, typename Sink>
+template <int Waves, int Cap = kCap, typename Sink>
 __device__ __forceinline__ void search_and_emit(Lds l, unsigned t, int b, unsigned bound,
                                                 int staged, int hi_n, int mine, int parity,
                                                 int k, Sink sink) {
-    using R = Regions<Waves>;
+    using R = Regions<Waves, Cap>;
     const int lane = lane_id();
     const int wave = wave_id();
     int lo_n = staged;
@@ -414,12 +416,12 @@ __device__ __forceinline__ void search_and_emit(Lds l, unsigned t, int b, unsign
 // Steps 1 and 2 for keys [s0, s1) of the row. Unsplit, the selection then
 // finishes here. Split, the slice instead writes what it staged, or its exact
 // winners when too many keys tie to stage, to `ent`, and its floors to `head`.
-template <int Threads, int Vec, bool WriteValues, bool Split>
+template <int Threads, int Vec, bool WriteValues, bool Split, int Cap = kCap>
 __device__ __forceinline__ void select_slice(const float* __restrict__ rowp, int s0, int s1, int k,
                                              int parts, Lds l, int* out, float* vout,
                                              SliceHead* head, uint2* ent, RowState* rs) {
     constexpr int Waves = Threads / kWave;
-    using R = Regions<Waves>;
+    using R = Regions<Waves, Cap>;
     constexpr int Region = R::Region;
     constexpr int Stride = R::Stride;
     const int lane = lane_id();
@@ -684,11 +686,11 @@ __device__ __forceinline__ void select_slice(const float* __restrict__ rowp, int
         return;
     }
 
-    search_and_emit<Waves>(l, t, b, bound, staged, hi_n, mine, parity, k,
-                           [out, vout, rowp](int pos, int i) {
-                               out[pos] = i;
-                               if constexpr (WriteValues) vout[pos] = rowp[i];
-                           });
+    search_and_emit<Waves, Cap>(l, t, b, bound, staged, hi_n, mine, parity, k,
+                                [out, vout, rowp](int pos, int i) {
+                                    out[pos] = i;
+                                    if constexpr (WriteValues) vout[pos] = rowp[i];
+                                });
 }
 
 // The merge of a split row, with wave w taking slice w. Slices are in index
@@ -878,9 +880,10 @@ __device__ __forceinline__ void short_row(int len, int k, const float* rowp, int
     }
 }
 
-#define TOPK_DECLARE_LDS(Waves)                                                              \
-    __shared__ __attribute__((aligned(16))) unsigned s_key[(Waves) * Regions<Waves>::Stride]; \
-    __shared__ __attribute__((aligned(16))) int s_idx[(Waves) * Regions<Waves>::Stride];      \
+#define TOPK_DECLARE_LDS(Waves, Cap)                                                          \
+    constexpr int Slots = (Waves) * Regions<Waves, Cap>::Stride;                              \
+    __shared__ __attribute__((aligned(16))) unsigned s_key[Slots];                            \
+    __shared__ __attribute__((aligned(16))) int s_idx[Slots];                                 \
     __shared__ unsigned s_fin[kFinish];                                                       \
     __shared__ int s_slot[kSlots * 16];                                                       \
     __shared__ int s_fin_n;                                                                   \
@@ -889,7 +892,7 @@ __device__ __forceinline__ void short_row(int len, int k, const float* rowp, int
     const Lds lds{s_key, s_idx, s_fin, &s_fin_n, &s_t, s_slot}
 
 // One workgroup per row.
-template <int Threads, int Vec, bool WriteValues>
+template <int Threads, int Vec, bool WriteValues, int Cap = kCap>
 __global__ void __launch_bounds__(Threads, 1)
     topk_ballot_kernel(const float* __restrict__ logits, const int* __restrict__ seq_lens,
                        int* __restrict__ indices, float* __restrict__ values, int stride,
@@ -904,9 +907,9 @@ __global__ void __launch_bounds__(Threads, 1)
         short_row<WriteValues>(len, k, rowp, out, vout);
         return;
     }
-    TOPK_DECLARE_LDS(Waves);
-    select_slice<Threads, Vec, WriteValues, false>(rowp, 0, len, k, 1, lds, out, vout, nullptr,
-                                                   nullptr, nullptr);
+    TOPK_DECLARE_LDS(Waves, Cap);
+    select_slice<Threads, Vec, WriteValues, false, Cap>(
+        rowp, 0, len, k, 1, lds, out, vout, nullptr, nullptr, nullptr);
 }
 
 // `parts` workgroups per row, each on one slice; the last of a row to finish
@@ -929,7 +932,7 @@ __global__ void __launch_bounds__(Threads, 1)
         if (part == 0) short_row<WriteValues>(len, k, rowp, out, vout);
         return;
     }
-    TOPK_DECLARE_LDS(Waves);
+    TOPK_DECLARE_LDS(Waves, kCap);
     __shared__ int s_last;
 
     // A multiple of 4 wide, so every slice starts float4-aligned.
@@ -988,6 +991,17 @@ static int check_shape(const float* logits, int stride, int k) {
     return 0;
 }
 
+// Query the current device. A process may use multiple GPU models.
+static bool is_mi308x() {
+    int device = 0;
+    hipDeviceProp_t props;
+    return hipGetDevice(&device) == hipSuccess &&
+           hipGetDeviceProperties(&props, device) == hipSuccess &&
+           props.multiProcessorCount == 80 &&
+           std::strncmp(props.gcnArchName, "gfx942", 6) == 0 &&
+           (props.gcnArchName[6] == ':' || props.gcnArchName[6] == '\0');
+}
+
 static size_t align256(size_t n) { return (n + 255) & ~static_cast<size_t>(255); }
 
 // AITER JIT uses -fvisibility=hidden and --gc-sections. Keep the C API
@@ -1001,6 +1015,18 @@ extern "C" int topk_ballot_launch(const float* logits, const int* seq_lens, int*
                                   float* values, int rows, int stride, int next_n, int k,
                                   hipStream_t stream) {
     if (const int rc = check_shape(logits, stride, k)) return rc;
+    if (!values && rows == 1 && next_n == 1 && k == 512 &&
+        (stride == 16384 || stride == 51200) && is_mi308x()) {
+        // Stage four keys per lane for candidate rows, three for ratio-2 rows.
+        // Overflow still uses the full register keys, including ties across waves.
+        if (stride == 16384)
+            topk_ballot_kernel<512, 8, false, 2048><<<1, 512, 0, stream>>>(
+                logits, seq_lens, indices, nullptr, stride, 1, 512);
+        else
+            topk_ballot_kernel<1024, 13, false, 3072><<<1, 1024, 0, stream>>>(
+                logits, seq_lens, indices, nullptr, stride, 1, 512);
+        return static_cast<int>(hipGetLastError());
+    }
     const bool ok = dispatch_vec<49>(stride, [&](auto vec) {
         constexpr int Vec = decltype(vec)::value;
         if (values)
