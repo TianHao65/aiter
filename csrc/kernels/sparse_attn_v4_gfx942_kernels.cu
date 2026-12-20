@@ -442,8 +442,8 @@ sparse_attn_v4_split_stage_4w_kernel(
 
 // 32 parallel 64-thread WGs per (t, hb), 16 dims (1 float4/lane) per WG!
 // Full unroll of up to 20 splits uses only ~90 VGPRs -> ZERO scratch, 100% pipelined L2 reads!
-template <bool FuseInvRope, int NumSplitsConst>
-__global__ void __launch_bounds__(kWave, 4)
+template <bool FuseInvRope, int NumSplitsConst, bool ShareStats = false>
+__global__ void __launch_bounds__(kWave, ShareStats ? 2 : 4)
 sparse_attn_v4_combine_32wg_kernel(
     const float2* __restrict__ part_ml, const fp32x4_t* __restrict__ part_acc,
     const float* __restrict__ attn_sink, uint16_t* __restrict__ out_ptr,
@@ -464,7 +464,31 @@ sparse_attn_v4_combine_32wg_kernel(
     fp32x4_t acc = {0.f, 0.f, 0.f, 0.f};
     const int64_t acc_base = (static_cast<int64_t>(group) * 32 + td) * ns;
 
-    if constexpr (NumSplitsConst > 0) {
+    if constexpr (ShareStats) {
+        // 4 lanes cover 20 splits for each of 16 heads. Reuse their weights
+        // and denominators while retaining the original FP32 accumulation order.
+        static_assert(NumSplitsConst == 20 && FuseInvRope);
+        float2 stats[5];
+        #pragma unroll
+        for (int i = 0; i < 5; ++i) {
+            stats[i] = part_ml[(ml_base + 4 * i + g) * kHeadTile + r];
+            m_final = fmaxf(m_final, stats[i].x);
+        }
+        m_final = fmaxf(m_final, __shfl_xor(m_final, 16));
+        m_final = fmaxf(m_final, __shfl_xor(m_final, 32));
+        l_final = sink_log2 == kNegLarge ? 0.f : exp2f(sink_log2 - m_final);
+        #pragma unroll
+        for (int i = 0; i < 5; ++i) {
+            const float w = stats[i].x == kNegLarge ? 0.f : exp2f(stats[i].x - m_final);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int src = j * kHeadTile + r;
+                const float weight = __shfl(w, src);
+                l_final += __shfl(stats[i].y, src) * weight;
+                acc += part_acc[(acc_base + 4 * i + j) * kWave + lane] * weight;
+            }
+        }
+    } else if constexpr (NumSplitsConst > 0) {
         float2 mls[NumSplitsConst];
         #pragma unroll
         for (int k = 0; k < NumSplitsConst; ++k) mls[k] = part_ml[(ml_base + k) * kHeadTile + r];
@@ -613,10 +637,15 @@ int sparse_attn_v4_gfx942_launch(
     if (split_status != hipSuccess) return static_cast<int>(split_status);
 
     dim3 grid2(static_cast<unsigned>(num_tokens), static_cast<unsigned>(h_blocks), 32);
+    const bool single_query = decode && num_tokens == 1 && num_heads == kHeadTile &&
+                              num_splits == 20 && fuse_irope;
     #define LAUNCH_COMB(NS) \
         do { \
             auto fn2 = fuse_irope ? sparse_attn_v4_combine_32wg_kernel<true, NS> \
                                   : sparse_attn_v4_combine_32wg_kernel<false, NS>; \
+            if constexpr ((NS) == 20) { \
+                if (single_query) fn2 = sparse_attn_v4_combine_32wg_kernel<true, 20, true>; \
+            } \
             hipLaunchKernelGGL( \
                 fn2, grid2, dim3(kWave, 1, 1), 0, stream, \
                 part_ml, part_acc, static_cast<const float*>(attn_sink), static_cast<uint16_t*>(out_ptr), \

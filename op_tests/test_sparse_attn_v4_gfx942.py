@@ -83,6 +83,18 @@ def test_two_source_attention(tokens, heads, prefix_len, rotate):
     torch.testing.assert_close(
         sparse_attn_v4_gfx942(*args, decode=tokens == 1, **rope), out, rtol=0, atol=0
     )
+    if tokens == 1 and heads == 16 and rotate:
+        # Identity RoPE selects the shared-statistics kernel. With no RoPE
+        # the same partials are combined by the generic twenty-split kernel.
+        identity = sparse_attn_v4_gfx942(
+            *args,
+            decode=True,
+            cos=torch.ones_like(cos),
+            sin=torch.zeros_like(sin),
+            positions=positions,
+        )
+        generic = sparse_attn_v4_gfx942(*args, decode=True)
+        torch.testing.assert_close(identity, generic, rtol=0, atol=0)
     if tokens > 1 and prefix_len:
         # An extra masked tile forces the generic CSR traversal without
         # changing a single valid key or its order. Compare all BF16 bits.
